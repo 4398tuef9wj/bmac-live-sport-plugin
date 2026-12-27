@@ -60,6 +60,12 @@ Base: upstream `rajhodedara/live-sport-plugin` at commit `61d8207` (2026-12-14).
    - JSON lines, one file a day, 7 days. Source host names and a daily viewer hash; no links, tokens or addresses.
    - `ADDON_NAME` sets the name shown in the player.
 
+11. **Is it the game at all? (`GameCheck.js`, needs ffmpeg and `NO_ADS_VISION_URL`)**
+   - A link can work and carry another programme. Every 30 s the source on screen is looked at with the picture model. When it does not show play, the other sources are looked at too. Four mismatches in a row, minus one for every look that does show play, and Best Stream moves and avoids that source for 20 minutes.
+   - Sources in reserve are looked at every minute until known, then every 4 minutes, so a wrong one is not picked when the main source freezes.
+   - Only a comparison counts: at half-time or when nobody shows play, nothing happens. Another game of the same sport is not recognised.
+   - If only wrong sources are left, a frozen source gets a second chance before they are used.
+
 ## Deploy
 
 Build with the repository Dockerfile and set:
