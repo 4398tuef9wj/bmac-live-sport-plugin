@@ -1388,7 +1388,7 @@ if (workerOffset === 0) {
 }
 
 const BIND_HOST = process.env.HOST || process.env.IP || '0.0.0.0';
-app.listen(PORT, BIND_HOST, () => {
+const server = app.listen(PORT, BIND_HOST, () => {
   console.log('');
   console.log('╔══════════════════════════════════════════════════════╗');
   console.log('║          🔴 Nuvio Live Sports Plugin                 ║');
@@ -1401,6 +1401,5 @@ app.listen(PORT, BIND_HOST, () => {
   console.log('╚══════════════════════════════════════════════════════╝');
   console.log('');
 });
-
-
-
+// Players ask for a playlist every few seconds. Node's 5 s default closes the connection in between.
+server.keepAliveTimeout = 75_000;

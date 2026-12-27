@@ -9,6 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 COPY package*.json ./
 RUN npm install
 
+# The "Be right back" video. Takes about 10 minutes, once.
+COPY public/noads public/noads
+COPY noads-cover noads-cover
+RUN [ -f noads-cover/a44100-2.m4a ] || sh public/noads/render.sh public/noads noads-cover
+
 # Copy source code and assets
 COPY . .
 

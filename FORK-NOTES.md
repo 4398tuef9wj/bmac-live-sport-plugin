@@ -51,7 +51,7 @@ Base: upstream `rajhodedara/live-sport-plugin` at commit `61d8207` (2026-12-14).
    - `NO_ADS_MAX_GAMES` (2) games at once; further games get the plain Best Stream.
    - `NO_ADS_SCOREBOARD=on` brings back the older scoreboard detector (`NO_ADS_LIBRARY` remembers scoreboards). Off by default: it once learned a pregame graphic and hid the national anthem.
    - Runs only while someone plays the row; stops 45 s after the last viewer.
-   - The cover is a bouncing "Be right back" (`bounce()` in `NoAdsService.js`).
+   - The cover is a finished video, made once by the Docker build (`public/noads/render.sh`): a silent, bouncing "Be right back". `CoverVideo.js` copies 2 s pieces out of it during a break; nothing is drawn or encoded while a game plays.
 
 9. **Smooth sources first (`StreamSmoothness.js`, needs ffmpeg)**
    - One segment per source is checked for lost and repeated frames when a stream list is opened. Best Stream prefers smooth, then sharp sources, and leaves one that turns choppy.

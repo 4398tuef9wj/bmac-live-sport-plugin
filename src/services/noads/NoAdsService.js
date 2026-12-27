@@ -22,6 +22,7 @@ const path = require('path');
 const { bestSnapshot, localFetch } = require('../BestStreamService');
 const { ScoreboardDetector, W, H } = require('./ScoreboardDetector');
 const { BreakJudge, BREAK_S, MAX_BREAK_S } = require('./BreakJudge');
+const { CoverReel, PIECE_S, prepare } = require('./CoverVideo');
 const vision = require('./VisionClient');
 const { SecondOpinion } = require('./SecondOpinion');
 const library = require('./ScoreboardLibrary');
@@ -30,7 +31,6 @@ const ts = require('./TsParser');
 
 const HOLD_S = BREAK_S + 10;    // the extra also evens out sources that deliver in bursts
 const VOTE_STEP_S = 1.4;       // picture model: at most one picture per this many seconds
-const COLOURS = 8;
 const START_S = 12;            // published before playback starts
 const WINDOW_S = 60;           // length of the published playlist
 const KEEP_S = 120;            // files stay this long after leaving it
@@ -44,6 +44,7 @@ const SLOW_START_TTL_MS = 15000; // sources still being looked up, e.g. just aft
 const MAX_SEGMENT_BYTES = 48 * 1024 * 1024;
 const MAX_SESSIONS = Math.max(1, parseInt(process.env.NO_ADS_MAX_GAMES || '2', 10) || 2);
 const ROOT = path.join(process.env.NO_ADS_DIR || os.tmpdir(), 'nuvio-no-ads');
+const COVER = { from: process.env.NO_ADS_COVER || `${process.cwd()}/noads-cover`, root: ROOT };
 const NO_ADS_PATH = '/api/manifest/noads/';
 const sessions = new Map();    // eventId -> Session
 
@@ -51,13 +52,6 @@ const useScoreboard = () => process.env.NO_ADS_SCOREBOARD === 'on';
 
 function enabled() {
   return process.env.NO_ADS === 'on';
-}
-
-// Joined by hand: the bundler rewrites path.join() with literal folders to its own output.
-function assetPath(name) {
-  const file = [process.env.NO_ADS_IMAGES || `${process.cwd()}/public/noads`, name].join('/');
-  if (!fs.statSync(file).isFile()) throw new Error(`cover image missing: ${name}`);
-  return file;
 }
 
 /** Resolves with stdout, or with [stdout, pipe:3] when `second` is set. */
@@ -78,29 +72,6 @@ function run(command, args, { second = false, timeoutMs = 20000 } = {}) {
       else reject(new Error(`${command} exited ${code}: ${err.slice(0, 200)}`));
     });
   });
-}
-
-/**
- * "Be right back" bouncing around like the DVD idle screen, new colour on every
- * hit. Position depends only on the time into the break, so pieces join up. It
- * crosses in 7 s and falls in 5 s: a perfect corner every 35 s, the first at 30 s.
- */
-function bounce({ width, height }, length, at) {
-  const even = (value) => Math.round(value / 2) * 2;
-  const w = even((width * 520) / 1920);
-  const h = even((w * 190) / 520);
-  const time = `(t+${(at + 5).toFixed(3)})`;
-  const sweep = (seconds) => `abs(mod(${time}/${seconds}\\,2)-1)`;
-  const hits = `mod(floor(${time}/7)+floor(${time}/5)\\,${COLOURS})`;
-  const inputs = ['-f', 'lavfi', '-t', length, '-i', `color=black:s=${width}x${height}:r=30`];
-  let filter = '';
-  let below = '[0:v]';
-  for (let i = 0; i < COLOURS; i++) {
-    inputs.push('-i', assetPath(`bounce${i}.png`));
-    filter += `[${i + 1}:v]scale=${w}:${h}[l${i}];${below}[l${i}]overlay=x='${width - w}*${sweep(7)}':y='${height - h}*${sweep(5)}':eval=frame:enable='eq(${hits}\\,${i})'[v${i}];`;
-    below = `[v${i}]`;
-  }
-  return { inputs, filter: `${filter}${below}format=yuv420p[out]` };
 }
 
 function parsePlaylist(text) {
@@ -153,7 +124,8 @@ class Session {
     this.second = new SecondOpinion(deps.sport || 'NFL or NBA');
     this.vote = null;      // last answer of the picture model: { at, score }
     this.holdS = HOLD_S;   // how far behind the source this session is
-    this.breakS = 0;       // how far into its bounce the cover screen is
+    this.reel = new CoverReel();
+    this.owed = 0;         // cover still to publish; below 0 when the last 2 s piece ran over
     this.entries = [];     // published
     this.files = [];       // { file, until } to remove
     this.nextEntry = Math.floor(Date.now() / 1000); // never lower than before a restart
@@ -321,7 +293,10 @@ class Session {
     if (!info) throw new Error('not a plain MPEG-TS video');
     const file = path.join(this.dir, `s${segment.sequence}-${crypto.randomBytes(3).toString('hex')}.ts`);
     await fs.promises.writeFile(file, data);
-    if (!this.format) this.format = await this.probe(file, info);
+    if (!this.format) {
+      this.format = await this.probe(file, info);
+      prepare(this.format, COVER).catch(() => {}); // ready before the first break
+    }
     const look = vision.enabled();
     const [frames, pictures] = await run('ffmpeg', ['-v', 'error', '-threads', '1', '-skip_frame', 'nokey', '-i', file, '-an',
       '-filter_complex', `[0:v]split[a][b];[a]scale=${W}:${H},format=gray[g];[b]scale=${vision.SIDE}:${vision.SIDE}:flags=bicubic,format=rgb24[c]`,
@@ -392,28 +367,23 @@ class Session {
   }
 
   async probe(file, info) {
-    const json = JSON.parse(await run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,sample_rate,channels', '-of', 'json', file]));
+    const json = JSON.parse(await run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,avg_frame_rate,sample_rate,channels', '-of', 'json', file]));
     const video = json.streams.find((item) => item.codec_type === 'video' && item.width);
     const audio = json.streams.find((item) => item.codec_type === 'audio' && Number(item.sample_rate) > 0);
     if (!video) throw new Error('no video in the stream');
-    return { width: video.width, height: video.height, rate: audio ? Number(audio.sample_rate) : 0, channels: audio && audio.channels === 1 ? 1 : 2, info };
+    const [frames, seconds] = String(video.avg_frame_rate).split('/').map(Number);
+    return { width: video.width, height: video.height, fps: frames / seconds || 30, rate: audio ? Number(audio.sample_rate) : 0, channels: audio && audio.channels === 1 ? 1 : 2, info };
   }
 
-  /** One piece of cover screen, continuing the source's clock. `bounceAt`: seconds into the break. */
-  async slate(format, pts, duration, bounceAt) {
+  /** The next 2 s of the finished cover video, on the source's clock. */
+  async slate(head) {
+    const video = await prepare(head.format, COVER).catch((error) => { this.fail(error.message); throw error; });
+    const { data, seam } = await this.reel.next(video, head.pts);
     const file = path.join(this.dir, `c${crypto.randomBytes(6).toString('hex')}.ts`);
-    const length = duration.toFixed(3);
-    const sound = format.rate > 0;
-    const { inputs, filter } = bounce(format, length, bounceAt);
-    const soundInput = COLOURS + 1;
-    await run('ffmpeg', ['-v', 'error', '-y', '-threads', '1', ...inputs,
-      ...(sound ? ['-f', 'lavfi', '-t', length, '-i', `anullsrc=r=${format.rate}:cl=${format.channels === 1 ? 'mono' : 'stereo'}`] : []),
-      '-filter_complex', filter, '-map', '[out]', ...(sound ? ['-map', `${soundInput}:a`] : []), '-t', length,
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-bf', '0', '-g', '60', '-threads', '1',
-      ...(sound ? ['-c:a', 'aac', '-b:a', '64k'] : []),
-      '-muxdelay', '0', '-muxpreload', '0', '-output_ts_offset', (pts / ts.CLOCK).toFixed(6), '-f', 'mpegts', file]);
-    this.files.push({ file, until: null });
-    return { file, record: this.files[this.files.length - 1] };
+    await fs.promises.writeFile(file, data);
+    const record = { file, until: null };
+    this.files.push(record);
+    return { file, record, seam };
   }
 
   /** Seconds of source that may be out by now: the source's clock, holdS late, at playing speed. */
@@ -442,27 +412,34 @@ class Session {
       const duration = group.reduce((sum, part) => sum + part.duration, 0);
       const base = { duration, discontinuity: head.discontinuity };
       if (head.ad) {
-        await this.cover(head, duration, base);
+        await this.cover(head, duration);
         this.hiddenS += duration;
         // Behind the cover the delay can grow without anybody missing a second.
         const extra = Math.min(HOLD_S - this.holdS, duration);
         if (extra >= 1) {
-          await this.cover(head, extra, { duration: extra, discontinuity: true });
+          await this.cover(head, extra);
           this.holdS += extra;
           this.anchor.base -= extra;
         }
       } else {
-        this.breakS = 0;
+        this.reel.stop();
+        if (this.skipped) base.discontinuity = true;
+        this.skipped = false;
         this.append({ ...base, kind: 'game', file: head.file, record: head.record, start: head.start, end: group[count - 1].end, tables: head.start > 0 ? head.info.tables : null });
       }
       this.published += duration;
     }
   }
 
-  async cover(head, duration, entry) {
-    const { file, record } = await this.slate(head.format, head.pts, duration, this.breakS);
-    this.breakS += duration;
-    this.append({ ...entry, kind: 'cover', file, record, start: 0, end: null });
+  /** Cover this many seconds, in whole pieces. What a piece runs over is taken off the next. */
+  async cover(head, duration) {
+    this.owed += duration;
+    this.skipped = true;
+    while (this.owed > 0 && this.active) {
+      const { file, record, seam } = await this.slate(head);
+      this.append({ kind: 'cover', duration: PIECE_S, discontinuity: Boolean(seam), file, record, start: 0, end: null });
+      this.owed -= PIECE_S;
+    }
   }
 
   append(entry) {

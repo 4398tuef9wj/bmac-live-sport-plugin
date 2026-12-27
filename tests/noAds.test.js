@@ -293,3 +293,39 @@ describe('second opinion', () => {
     expect(unsure([])).toBe(false);
   });
 });
+
+test('the finished cover video joins without a seam and keeps the track numbers of the game', async () => {
+  const { execFileSync } = require('child_process');
+  const { CoverReel, pick, prepare, shift } = require('../src/services/noads/CoverVideo');
+  const { parse } = require('../src/services/noads/TsParser');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-'));
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', '-bf', '0', '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', path.join(dir, 'p1080f60.mp4')]);
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=r=44100', '-t', '8', '-ac', '2', '-c:a', 'aac', path.join(dir, 'a44100-2.m4a')]);
+    const format = { height: 1080, fps: 59.94, rate: 44100, channels: 2, info: { videoPid: 256, audioPid: 257 } };
+    const video = await prepare(format, { from: dir, root: dir });
+    expect(video.pieces).toBe(4);
+    const reel = new CoverReel(0);
+    const from = 2 ** 33 - 90000 * 3; // the clock wraps inside this break
+    const parts = [];
+    for (let i = 0; i < 4; i++) parts.push(await reel.next(video, from));
+    expect(parts.map((p) => p.seam)).toEqual([true, false, false, false]);
+    parts.forEach((p, i) => {
+      const info = parse(p.data);
+      expect([info.videoPid, info.audioPid, info.keyframes.length]).toEqual([256, 257, 1]);
+      expect(elapsed(from, info.pts)).toBeCloseTo(i * 2, 3);
+    });
+    const file = path.join(dir, 'joined.ts');
+    fs.writeFileSync(file, Buffer.concat(parts.map((p) => shift(p.data, 90000 * 10))));
+    for (const [stream, step] of [['v', 3000], ['a', (1024 * 90000) / 44100]]) {
+      const times = execFileSync('ffprobe', ['-v', 'error', '-select_streams', stream, '-show_entries', 'packet=pts', '-of', 'csv=p=0', file]).toString().trim().split(/[,\s]+/).map(Number);
+      expect(times.length).toBeGreaterThan(200);
+      for (let i = 1; i < times.length; i++) expect(Math.abs(times[i] - times[i - 1] - step)).toBeLessThanOrEqual(2);
+    }
+    expect(pick({ height: 480, fps: 60, rate: 0 })).toEqual({ video: 'p540f30', audio: null });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
