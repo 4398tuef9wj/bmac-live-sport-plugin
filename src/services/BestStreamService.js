@@ -11,6 +11,7 @@ const playbackLog = require('./PlaybackLog');
 const segmentRelay = require('./SegmentRelay');
 const smoothness = require('./StreamSmoothness');
 const gameCheck = require('./GameCheck');
+const { SourceHealth } = require('./SourceHealth');
 
 const PROBE_TIMEOUT_MS = 9000;
 const NEGATIVE_TTL_MS = 10000;
@@ -30,6 +31,7 @@ const GAME_LOOK_MS = 30000;      // is the source on screen showing the game?
 const RESERVE_LOOK_MS = 60000;   // and the ones in reserve, until they are known
 const RESERVE_KNOWN_MS = 4 * 60 * 1000;
 const MAX_RESERVES = 4;
+const PULSE_MS = 12000;          // are the sources in reserve still moving?
 const RESERVE_LIST_MS = 3 * 60 * 1000; // links expire, and sources come and go during a game
 const SWITCH_SEGMENTS = 3;
 const CUSHION_S = 12;            // held back, so sources that deliver in bursts play evenly
@@ -222,7 +224,7 @@ async function listSources(eventId, requestBase) {
 async function findWorkingStreams(eventId, requestBase, fresh = false) {
   const candidates = await listSources(eventId, requestBase);
   const results = await Promise.all(candidates.map((item) => checkStream(item.url, requestBase, fresh)));
-  return { total: candidates.length, working: candidates.filter((_, index) => results[index] === 'ok') };
+  return { total: candidates.length, candidates, working: candidates.filter((_, index) => results[index] === 'ok') };
 }
 
 function prune(now) {
@@ -236,7 +238,7 @@ function prune(now) {
 
 function recordOf(eventId) {
   let item = records.get(eventId);
-  if (!item) records.set(eventId, item = { record: new gameCheck.GameRecord(), lookAt: 0, reserveAt: 0, busy: false });
+  if (!item) records.set(eventId, item = { record: new gameCheck.GameRecord(), health: new SourceHealth(), pulseAt: 0, lookAt: 0, reserveAt: 0, busy: false });
   item.usedAt = Date.now();
   return item;
 }
@@ -253,6 +255,27 @@ function nextSource(working, { avoidUrl, isBad, stuck }) {
   if (good) return good;
   if (same && !isBad(same.url) && !stuck) return same;
   return others[0] || same;
+}
+
+/** Follow the playlists of the sources in reserve, so that a source that stands still is never the next one. */
+async function watchReserves(eventId, requestBase, pick) {
+  const item = recordOf(eventId);
+  const now = Date.now();
+  if (item.pulsing || now - item.pulseAt < PULSE_MS || !item.reserves) return;
+  item.pulsing = true;
+  item.pulseAt = now;
+  try {
+    const id = gameCheck.sourceId(pick.url);
+    await Promise.all(item.reserves.filter((url) => gameCheck.sourceId(url) !== id).slice(0, MAX_RESERVES).map(async (url) => {
+      let text = await fetchPlaylist(url, requestBase).catch(() => null);
+      if (text && text.includes('#EXT-X-STREAM-INF')) {
+        const child = normalizeCandidateUrl(new URL(uris(text)[0], url).toString(), requestBase);
+        if (!child) return;
+        text = await fetchPlaylist(child, requestBase).catch(() => null);
+      }
+      item.health.pulse(url, text && tailOf(text), text ? targetOf(text) : 0);
+    }));
+  } finally { item.pulsing = false; }
 }
 
 /** Look at the source on screen, and now and then at the ones in reserve. Leaves a source that shows something else. */
@@ -301,12 +324,16 @@ async function choose(key, eventId, requestBase, avoidUrl = null, reason = 'star
   if (inFlight.has(key)) return inFlight.get(key);
   const job = (async () => {
     let working = [];
-    try { ({ working } = await findWorkingStreams(eventId, requestBase, Boolean(avoidUrl))); } catch (_) {}
-    working = await smoothFirst(working).catch(() => working);
+    const known = recordOf(eventId);
+    if (avoidUrl) known.health.failed(avoidUrl, reason);
+    let candidates = [];
+    try { ({ working, candidates } = await findWorkingStreams(eventId, requestBase, Boolean(avoidUrl))); } catch (_) {}
+    if (candidates.length) Object.assign(known, { reserves: candidates.map((entry) => entry.url), listedAt: Date.now() });
+    working = known.health.order(await smoothFirst(working).catch(() => working));
     const now = Date.now();
     prune(now);
     const old = picks.get(key);
-    const { record } = recordOf(eventId);
+    const { record } = known;
     const isBad = (url) => record.isBad(gameCheck.sourceId(url));
     // Leaving another programme: first the sources just seen showing the game.
     if (showing.length) working = [...working].sort((a, b) => showing.includes(gameCheck.sourceId(b.url)) - showing.includes(gameCheck.sourceId(a.url)));
@@ -344,18 +371,20 @@ async function readPick(pick, requestBase) {
   return child;
 }
 
+const tailOf = (text) => `${(text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || ''}|${uris(text).pop()}`;
+const targetOf = (text) => Number((text.match(/#EXT-X-TARGETDURATION:(\d+)/) || [])[1]) || 0;
+
 /** True when a live playlist has not gained a segment for two and a half segments. */
 function isFrozen(pick, text) {
   if (text.includes('#EXT-X-STREAM-INF') || text.includes('#EXT-X-ENDLIST')) return false;
-  const sequence = (text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || '';
-  const tail = `${sequence}|${uris(text).pop()}`;
+  const tail = tailOf(text);
   if (tail !== pick.tail) {
     if (pick.tail) pick.moved = true;
     pick.tail = tail;
     pick.tailAt = Date.now();
     return false;
   }
-  const target = Number((text.match(/#EXT-X-TARGETDURATION:(\d+)/) || [])[1]) || 0;
+  const target = targetOf(text);
   return Date.now() - pick.tailAt > Math.max(FROZEN_MIN_MS, target * 2500);
 }
 
@@ -379,6 +408,7 @@ async function bestSnapshot(eventId, requestBase) {
     if (text && !isFrozen(pick, text)) {
       pick.failures = 0;
       watchGame(key, eventId, requestBase, pick).catch(() => {});
+      watchReserves(eventId, requestBase, pick).catch(() => {});
       return { text, source: pick.url, url: pick.childUrl || pick.url };
     }
     pick.failures += 1;

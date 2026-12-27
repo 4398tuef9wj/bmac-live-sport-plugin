@@ -1092,6 +1092,41 @@ class MatchAggregator {
     }
   }
 
+  /**
+   * Adds the ids that a fixture had in the previous sync to the row that now
+   * carries the same fixture. Only for dated fixtures around their kickoff, and
+   * only when exactly one current row is the same event.
+   */
+  _keepFormerIds(previous, current, now) {
+    const MAX_ALIASES = 40;
+    const known = new Set();
+    for (const row of current) {
+      if (!row) continue;
+      if (row.id) known.add(String(row.id));
+      for (const aid of row.aliasIds || []) known.add(String(aid));
+    }
+    const near = (row) => {
+      if (!row || !row.id || row.category === 'networks' || row.isChannel || !row.date || row.date === '0') return false;
+      const kickoff = _parseEventDate(row.date);
+      return Boolean(kickoff) && Math.abs(now - kickoff) <= 24 * 3600 * 1000;
+    };
+    let candidates = null;
+    let renamed = 0;
+    for (const prev of previous) {
+      if (!near(prev)) continue;
+      const lost = [prev.id, ...(prev.aliasIds || [])].filter((id) => id && !known.has(String(id)));
+      if (lost.length === 0) continue;
+      if (!candidates) candidates = current.filter(near).map((row) => ({ row, pre: { ...this._precompute({ ...row }), id: '' } }));
+      const before = { ...this._precompute({ ...prev }), id: '' };
+      const same = candidates.filter((c) => this._sameEventPre(before, c.pre));
+      if (same.length !== 1) continue;
+      const { row } = same[0];
+      row.aliasIds = [...new Set([...(row.aliasIds || []), ...lost])].slice(0, MAX_ALIASES);
+      renamed++;
+    }
+    return renamed;
+  }
+
   async syncMatches(options = {}) {
     const forceReplays = typeof options === 'boolean' ? options : Boolean(options && options.forceReplays);
     console.log('[MatchAggregator] Fetching from all providers...' + (forceReplays ? ' (forceReplays=true)' : ''));
@@ -1966,6 +2001,18 @@ class MatchAggregator {
       }
     } catch (carryErr) {
       console.error('[MatchAggregator] Provider carry-forward failed:', carryErr.message);
+    }
+
+    // A merged fixture is named after whichever provider listed it first, so its
+    // id changes when that provider drops it. A TV that still shows the old card
+    // then asks for an id nobody knows. Keep the old ids as aliases.
+    try {
+      const prevRows = (this.cacheService && typeof this.cacheService.getMatchesReadOnly === 'function')
+        ? (this.cacheService.getMatchesReadOnly() || []) : [];
+      const kept = this._keepFormerIds(prevRows, activeMatches, Date.now());
+      if (kept > 0) console.log(`[MatchAggregator] Kept former ids for ${kept} renamed fixture(s).`);
+    } catch (aliasErr) {
+      console.warn('[MatchAggregator] keeping former ids failed:', aliasErr.message);
     }
 
     // Observability only: say which previously-live fixtures vanished this sync.

@@ -252,7 +252,12 @@ class Session {
       }
       this.holdS = Math.max(0, Math.min(HOLD_S, seconds - START_S));
     } else if (switched || restarted) {
-      list = segments.slice(-2);
+      // The old source was silent for a while. Take what was missed from the new one,
+      // or every change of source would eat into the delay until the player runs dry.
+      const missing = this.anchor ? this.holdS - (Math.max(this.edge || 0, this.clock) - this.due()) : 0;
+      let from = segments.length;
+      for (let seconds = 0; from > 0 && (segments.length - from < 2 || seconds < Math.min(missing, HOLD_S)); ) seconds += segments[--from].duration;
+      list = segments.slice(from);
       this.breakNext = true;
       this.format = null;
       // Another feed can carry another scoreboard. Without this the old one would
@@ -391,6 +396,12 @@ class Session {
     const edge = Math.max(this.edge || 0, this.clock);
     if (!this.anchor) this.anchor = { at: this.now(), base: edge - this.holdS };
     const due = this.anchor.base + (this.now() - this.anchor.at) / 1000;
+    if (edge < due) {
+      // Ran dry. Go on from here without a delay; the next covered break builds it up again.
+      this.holdS = 0;
+      this.anchor = { at: this.now(), base: edge };
+      return edge;
+    }
     if (edge - due <= this.holdS + 20) return due;
     this.anchor = { at: this.now(), base: edge - this.holdS - 10 };
     return this.anchor.base;
