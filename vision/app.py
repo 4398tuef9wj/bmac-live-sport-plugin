@@ -1,4 +1,5 @@
 """Scores pictures: above 0 looks like a commercial, below 0 like a live game.
+"studio" is the same with a studio panel counted as a commercial.
 
 CLIP ViT-B/32 on the CPU. The sentences it compares with are precomputed in
 prompts.json, so only the image half of the model is needed.
@@ -36,7 +37,9 @@ def score(picture):
     pixels = ((picture.reshape(224, 224, 3).astype(np.float32) / 255 - mean) / std).transpose(2, 0, 1)[None]
     found = model.run(None, {name: pixels})[0][0]
     found /= np.linalg.norm(found)
-    return round(likely(100 * prompts["ad"] @ found) - likely(100 * prompts["game"] @ found), 2)
+    game = likely(100 * prompts["game"] @ found)
+    both = np.concatenate([prompts["ad"], prompts["studio"]])
+    return round(likely(100 * prompts["ad"] @ found) - game, 2), round(likely(100 * both @ found) - game, 2)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -57,7 +60,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "send raw 224x224 RGB pictures"})
         pictures = np.frombuffer(self.rfile.read(length), np.uint8).reshape(-1, SIZE)
         with lock:
-            return self.reply(200, {"scores": [score(picture) for picture in pictures]})
+            found = [score(picture) for picture in pictures]
+        return self.reply(200, {"scores": [ad for ad, _ in found], "studio": [studio for _, studio in found]})
 
     def log_message(self, *_):
         pass

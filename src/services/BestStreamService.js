@@ -40,6 +40,11 @@ const BEST_PATH = '/api/manifest/best/';
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36';
 
 const picks = new Map(); // `${base}|${id}` -> { working, index, failures, usedAt, emptyUntil }
+const US_SPORTS = new Set(['american_football', 'college', 'basketball', 'baseball', 'hockey']);
+const US_RETURN_MS = 90000;      // on a foreign broadcast at least this long before going back
+const US_RETURN = 'back to the US broadcast';
+let categoryOf = () => null;     // event id -> category, set by streams.js
+const setCategoryLookup = (lookup) => { categoryOf = lookup; };
 const inFlight = new Map();
 const records = new Map(); // event id -> { record, usedAt, lookAt, reserveAt, busy }
 
@@ -238,7 +243,7 @@ function prune(now) {
 
 function recordOf(eventId) {
   let item = records.get(eventId);
-  if (!item) records.set(eventId, item = { record: new gameCheck.GameRecord(), health: new SourceHealth(), pulseAt: 0, lookAt: 0, reserveAt: 0, busy: false });
+  if (!item) records.set(eventId, item = { record: new gameCheck.GameRecord(), health: new SourceHealth(), rates: new Map(), pulseAt: 0, lookAt: 0, reserveAt: 0, busy: false });
   item.usedAt = Date.now();
   return item;
 }
@@ -257,8 +262,29 @@ function nextSource(working, { avoidUrl, isBad, stuck }) {
   return others[0] || same;
 }
 
+/** A test for foreign broadcasts of a US game, by the picture rates measured so far. */
+function foreignTest(eventId) {
+  let category = null;
+  try { category = categoryOf(eventId); } catch (_) {}
+  if (!US_SPORTS.has(category)) return () => false;
+  const { rates } = recordOf(eventId);
+  return (url) => { const fps = rates.get(gameCheck.sourceId(url)); return fps !== undefined && smoothness.isForeignRate(fps); };
+}
+
+/** Remember the picture rates of these sources, as far as they are measured. */
+async function learnRates(eventId, items) {
+  const { rates } = recordOf(eventId);
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, 300, null); });
+  await Promise.all(items.map(async (item) => {
+    const value = await Promise.race([smooth(item.url).catch(() => null), late]);
+    if (value && value.fps) rates.set(gameCheck.sourceId(item.url), value.fps);
+  }));
+  clearTimeout(timer);
+}
+
 /** Follow the playlists of the sources in reserve, so that a source that stands still is never the next one. */
-async function watchReserves(eventId, requestBase, pick) {
+async function watchReserves(key, eventId, requestBase, pick) {
   const item = recordOf(eventId);
   const now = Date.now();
   if (item.pulsing || now - item.pulseAt < PULSE_MS || !item.reserves) return;
@@ -275,6 +301,12 @@ async function watchReserves(eventId, requestBase, pick) {
       }
       item.health.pulse(url, text && tailOf(text), text ? targetOf(text) : 0);
     }));
+    // On a foreign broadcast only for as long as no US one is steady.
+    const isForeign = foreignTest(eventId);
+    if (isForeign(pick.url) && now - pick.since >= US_RETURN_MS && picks.get(key) === pick
+      && item.reserves.some((url) => item.rates.has(gameCheck.sourceId(url)) && !isForeign(url) && item.health.steady(url) && !item.record.isBad(gameCheck.sourceId(url)))) {
+      await choose(key, eventId, requestBase, pick.url, US_RETURN);
+    }
   } finally { item.pulsing = false; }
 }
 
@@ -329,7 +361,10 @@ async function choose(key, eventId, requestBase, avoidUrl = null, reason = 'star
     let candidates = [];
     try { ({ working, candidates } = await findWorkingStreams(eventId, requestBase, Boolean(avoidUrl))); } catch (_) {}
     if (candidates.length) Object.assign(known, { reserves: candidates.map((entry) => entry.url), listedAt: Date.now() });
-    working = known.health.order(await smoothFirst(working).catch(() => working));
+    working = await smoothFirst(working).catch(() => working);
+    await learnRates(eventId, working);
+    const isForeign = foreignTest(eventId);
+    working = known.health.order(working, Date.now(), isForeign);
     const now = Date.now();
     prune(now);
     const old = picks.get(key);
@@ -339,7 +374,9 @@ async function choose(key, eventId, requestBase, avoidUrl = null, reason = 'star
     if (showing.length) working = [...working].sort((a, b) => showing.includes(gameCheck.sourceId(b.url)) - showing.includes(gameCheck.sourceId(a.url)));
     const stuck = Boolean(old && old.repeated && !old.moved);
     const next = nextSource(working, { avoidUrl, isBad, stuck });
-    const pick = { repeated: Boolean(next && next.url === avoidUrl), moved: false, url: next ? next.url : null, childUrl: null, tail: '', tailAt: now, failures: 0, usedAt: now, emptyUntil: now + NEGATIVE_TTL_MS };
+    // Going back is a choice, not a need: stay when no US broadcast turns out to work.
+    if (reason === US_RETURN && old && (!next || isForeign(next.url) || isBad(next.url))) { old.since = now; return old; }
+    const pick = { since: now, repeated: Boolean(next && next.url === avoidUrl), moved: false, url: next ? next.url : null, childUrl: null, tail: '', tailAt: now, failures: 0, usedAt: now, emptyUntil: now + NEGATIVE_TTL_MS };
     picks.set(key, pick);
     playbackLog.log(avoidUrl ? 'source_switch' : 'source_pick', { game: eventId, reason, from: avoidUrl ? playbackLog.host(avoidUrl) : undefined,
       to: next ? playbackLog.host(next.url) : null, label: next && next.title, smooth: next ? await smooth(next.url).then((v) => v && { height: v.height, fps: v.fps, lost: v.lost, fresh: v.fresh && Number(v.fresh.toFixed(2)) }).catch(() => null) : null, working: working.length, same: Boolean(next && next.url === avoidUrl) });
@@ -408,7 +445,7 @@ async function bestSnapshot(eventId, requestBase) {
     if (text && !isFrozen(pick, text)) {
       pick.failures = 0;
       watchGame(key, eventId, requestBase, pick).catch(() => {});
-      watchReserves(eventId, requestBase, pick).catch(() => {});
+      watchReserves(key, eventId, requestBase, pick).catch(() => {});
       return { text, source: pick.url, url: pick.childUrl || pick.url };
     }
     pick.failures += 1;
@@ -639,4 +676,4 @@ async function bestPlaylist(eventId, requestBase) {
   return timeline.render();
 }
 
-module.exports = { BEST_PATH, bestPlaylist, bestSnapshot, nextSource, Timeline, parseLive, localFetch, dropDeadStreams, findWorkingStreams, isOffGameChannel, normalizeCandidateUrl };
+module.exports = { BEST_PATH, setCategoryLookup, bestPlaylist, bestSnapshot, nextSource, Timeline, parseLive, localFetch, dropDeadStreams, findWorkingStreams, isOffGameChannel, normalizeCandidateUrl };

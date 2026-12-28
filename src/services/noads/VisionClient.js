@@ -9,14 +9,18 @@ let restUntil = 0;
 
 const enabled = () => Boolean(process.env.NO_ADS_VISION_URL) && Date.now() >= restUntil;
 
-/** @returns {Promise<number[]|null>} above 0 looks like a commercial, below 0 like the game */
-async function scores(pictures) {
+/**
+ * @param studio also count a studio panel as a break (foreign broadcasts fill the US commercials with one)
+ * @returns {Promise<number[]|null>} above 0 looks like a commercial, below 0 like the game
+ */
+async function scores(pictures, { studio = false } = {}) {
   if (!pictures.length || !enabled()) return null;
   try {
     const response = await fetch(`${process.env.NO_ADS_VISION_URL}/score`, { method: 'POST', body: Buffer.concat(pictures), signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = await response.json();
-    return Array.isArray(body.scores) && body.scores.length === pictures.length ? body.scores : null;
+    const list = (studio && body.studio) || body.scores;
+    return Array.isArray(list) && list.length === pictures.length ? list : null;
   } catch (error) {
     restUntil = Date.now() + REST_MS;
     console.warn(`[noads] picture model unavailable, showing everything: ${error.message}`);

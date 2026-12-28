@@ -100,4 +100,10 @@ function order(items, valueOf) {
     .sort((a, b) => a.rank - b.rank || b.height - a.height || a.index - b.index).map(({ item }) => item);
 }
 
-module.exports = { check, order, timing, losesFrames };
+/**
+ * US channels send 60 or 30 pictures per second (or film's 24), channels in Europe and most of Asia
+ * 50 or 25. So the rate tells a foreign broadcast of a US game, with its own studio in every break.
+ */
+const isForeignRate = (fps) => Math.abs(fps - 50) < 0.7 || Math.abs(fps - 25) < 0.45;
+
+module.exports = { check, order, timing, losesFrames, isForeignRate };

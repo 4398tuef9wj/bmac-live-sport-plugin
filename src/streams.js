@@ -1,7 +1,7 @@
 const container = require('./container');
 const SportsProfile = require('./services/SportsProfile');
 const { parseEventId } = require('./services/EventId');
-const { BEST_PATH, normalizeCandidateUrl, dropDeadStreams, isOffGameChannel } = require('./services/BestStreamService');
+const { BEST_PATH, normalizeCandidateUrl, dropDeadStreams, isOffGameChannel, setCategoryLookup } = require('./services/BestStreamService');
 const { NO_ADS_PATH, supportsNoAds } = require('./services/noads/NoAdsService');
 const ChannelCountryService = require('./services/ChannelCountryService');
 const ChannelIdentityService = require('./services/ChannelIdentityService');
@@ -1696,6 +1696,12 @@ function deduplicateResolutions(streams) {
   streams.push(...dedupedStreams);
   return streams;
 }
+
+// Best Stream prefers the US broadcast, but only for US sports.
+setCategoryLookup((eventId) => {
+  const match = container.resolve('cacheService').findMatch(parseEventId(String(eventId).replace('nuvio_sport_', '')).matchId);
+  return match ? match.category : null;
+});
 
 async function handleStream(type, id, config) {
   if ((type !== 'tv' && type !== 'series' && type !== 'channel') || !id.startsWith('nuvio_sport_')) {

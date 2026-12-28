@@ -24,6 +24,7 @@ const { ScoreboardDetector, W, H } = require('./ScoreboardDetector');
 const { BreakJudge, BREAK_S, MAX_BREAK_S } = require('./BreakJudge');
 const { CoverReel, PIECE_S, prepare } = require('./CoverVideo');
 const vision = require('./VisionClient');
+const { isForeignRate } = require('../StreamSmoothness');
 const { SecondOpinion } = require('./SecondOpinion');
 const library = require('./ScoreboardLibrary');
 const playbackLog = require('../PlaybackLog');
@@ -317,7 +318,8 @@ class Session {
     if (look) {
       await this.ask(looks, pictures);
       // Not while starting: the viewer is waiting.
-      if (this.playable) await this.second.review(looks, pictures);
+      // On a foreign broadcast it would call the studio panel part of the game.
+      if (this.playable && !this.foreign) await this.second.review(looks, pictures);
     }
 
     // Cut points: keyframes at least MIN_PART_S apart. The first part starts with the segment.
@@ -352,6 +354,9 @@ class Session {
     this.progressAt = Date.now();
   }
 
+  /** Another country's broadcast of the game: its studio panel stands where the US one has commercials. */
+  get foreign() { return Boolean(this.format && isForeignRate(this.format.fps)); }
+
   /** Ask the picture model about frames without a visible scoreboard. */
   async ask(looks, pictures) {
     const asked = [];
@@ -361,7 +366,7 @@ class Session {
       asked.push(i);
       last = item.time;
     });
-    const scores = await vision.scores(asked.map((i) => pictures.subarray(i * vision.PICTURE_BYTES, (i + 1) * vision.PICTURE_BYTES)));
+    const scores = await vision.scores(asked.map((i) => pictures.subarray(i * vision.PICTURE_BYTES, (i + 1) * vision.PICTURE_BYTES)), { studio: this.foreign });
     if (asked.length && !scores) { this.vote = null; return; }
     asked.forEach((i, n) => { looks[i].score = scores[n]; });
     // Frames in between share the answer of the frame before them.
